@@ -5,20 +5,6 @@ resource "aws_vpc" "main" {
   tags                 = { Name = "nat-vpc" }
 }
 
-resource "aws_internet_gateway" "igw" {
-  vpc_id = aws_vpc.main.id
-  tags   = { Name = "main-igw" }
-}
-
-# Public Subnet (NAT Gateway must live here)
-resource "aws_subnet" "public" {
-  vpc_id                  = aws_vpc.main.id
-  cidr_block              = "10.0.1.0/24"
-  availability_zone       = "us-east-1a"
-  map_public_ip_on_launch = true
-  tags                    = { Name = "public-subnet" }
-}
-
 # Private Subnet (EC2 lives here)
 resource "aws_subnet" "private" {
   vpc_id            = aws_vpc.main.id
@@ -27,45 +13,10 @@ resource "aws_subnet" "private" {
   tags              = { Name = "private-subnet" }
 }
 
-resource "aws_eip" "nat" {
-  domain = "vpc"
-  tags   = { Name = "nat-eip" }
-}
-
-resource "aws_nat_gateway" "nat" {
-  allocation_id = aws_eip.nat.id
-  subnet_id     = aws_subnet.public.id
-  depends_on    = [aws_internet_gateway.igw]
-  tags          = { Name = "nat-gw" }
-}
-
-# Public Route Table → IGW (needed so NAT GW can reach the internet)
-resource "aws_route_table" "public" {
-  vpc_id = aws_vpc.main.id
-
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.igw.id
-  }
-
-  tags = { Name = "public-rt" }
-}
-
-resource "aws_route_table_association" "public" {
-  subnet_id      = aws_subnet.public.id
-  route_table_id = aws_route_table.public.id
-}
-
-# Private Route Table → NAT Gateway
+# Private Route Table — no route to internet (fully isolated)
 resource "aws_route_table" "private" {
   vpc_id = aws_vpc.main.id
-
-  route {
-    cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.nat.id
-  }
-
-  tags = { Name = "private-rt" }
+  tags   = { Name = "private-rt" }
 }
 
 resource "aws_route_table_association" "private" {
@@ -106,44 +57,11 @@ resource "local_sensitive_file" "bastion_pem" {
 }
 
 # ---------------------------------------------------------------------------
-# Security Group — bastion (SSH inbound from anywhere)
-# ---------------------------------------------------------------------------
-resource "aws_security_group" "bastion" {
-  name   = "bastion-sg"
-  vpc_id = aws_vpc.main.id
-
-  ingress {
-    description = "SSH from internet"
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  tags = { Name = "bastion-sg" }
-}
-
-# ---------------------------------------------------------------------------
-# Security Group — private EC2 (SSH from bastion only)
+# Security Group — private EC2 (no inbound from anywhere)
 # ---------------------------------------------------------------------------
 resource "aws_security_group" "private_ec2" {
   name   = "private-ec2-sg"
   vpc_id = aws_vpc.main.id
-
-  ingress {
-    description     = "SSH from bastion"
-    from_port       = 22
-    to_port         = 22
-    protocol        = "tcp"
-    security_groups = [aws_security_group.bastion.id]
-  }
 
   egress {
     from_port   = 0
@@ -156,21 +74,7 @@ resource "aws_security_group" "private_ec2" {
 }
 
 # ---------------------------------------------------------------------------
-# Bastion — public subnet, SSH jump host
-# ---------------------------------------------------------------------------
-resource "aws_instance" "bastion" {
-  ami                         = data.aws_ami.al2023.id
-  instance_type               = "t3.micro"
-  subnet_id                   = aws_subnet.public.id
-  key_name                    = aws_key_pair.bastion.key_name
-  vpc_security_group_ids      = [aws_security_group.bastion.id]
-  associate_public_ip_address = true
-
-  tags = { Name = "bastion" }
-}
-
-# ---------------------------------------------------------------------------
-# EC2 — private subnet, reachable only via bastion
+# EC2 — private subnet, no route to internet
 # ---------------------------------------------------------------------------
 resource "aws_instance" "private" {
   ami                    = data.aws_ami.al2023.id
