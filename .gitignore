@@ -49,3 +49,6 @@ terraform.rc
 __pycache__/
 .ropeproject/
 tfplan
+
+# bedrock tfvars hold feature flags only, no secrets — keep them tracked
+!bedrock/terraform/*.tfvars

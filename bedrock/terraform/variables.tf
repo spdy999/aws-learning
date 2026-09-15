@@ -54,6 +54,15 @@ variable "log_retention_days" {
   default     = 7
 }
 
+variable "tag_iam_policy" {
+  description = <<-EOT
+    Tag the invoke policy. The KodeKloud playground denies iam:TagPolicy, and
+    CreatePolicy fails when a tags block is present, so this is off by default.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "policy_name_suffix" {
   description = <<-EOT
     Appended to the invoke policy name. The KodeKloud playground allows
