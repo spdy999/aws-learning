@@ -14,6 +14,27 @@ locals {
   # an assumed role is not, and cannot have a managed policy attached this way).
   caller_user_name = try(regex("^arn:aws:iam::[0-9]+:user/(.+)$", data.aws_caller_identity.current.arn)[0], null)
 
+  kms_count  = var.enable_invocation_logging && var.enable_customer_managed_key ? 1 : 0
+  vpce_count = var.enable_vpc_endpoint ? 1 : 0
+
+  invoke_actions = [
+    "bedrock:InvokeModel",
+    "bedrock:InvokeModelWithResponseStream",
+    "bedrock:Converse",
+    "bedrock:ConverseStream",
+  ]
+
+  model_arn = "arn:aws:bedrock:${local.region}::foundation-model/${var.model_id}"
+
+  allowed_regions = length(var.allowed_regions) > 0 ? var.allowed_regions : [var.aws_region]
+
+  require_guardrail = var.enable_guardrail && var.require_guardrail_on_invoke
+  require_vpce      = var.enable_vpc_endpoint && var.require_vpc_endpoint_on_invoke
+
+  # Appending ":<version>" pins callers to the published version, so editing the
+  # Draft cannot change what production is allowed to use.
+  guardrail_condition_value = var.enable_guardrail ? "${aws_bedrock_guardrail.this[0].guardrail_arn}:${aws_bedrock_guardrail_version.this[0].version}" : ""
+
   tags = {
     Project   = local.name
     ManagedBy = "terraform"
@@ -32,6 +53,7 @@ resource "aws_cloudwatch_log_group" "invocation" {
 
   name              = "/aws/bedrock/${local.name}/invocations"
   retention_in_days = var.log_retention_days
+  kms_key_id        = try(aws_kms_key.logs[0].arn, null)
   tags              = local.tags
 }
 
@@ -60,8 +82,13 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "invocation" {
 
   rule {
     apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
+      sse_algorithm     = local.kms_count > 0 ? "aws:kms" : "AES256"
+      kms_master_key_id = try(aws_kms_key.logs[0].arn, null)
     }
+
+    # Cuts KMS calls, and the cost of them, by reusing one data key per prefix
+    # instead of requesting one per object.
+    bucket_key_enabled = local.kms_count > 0
   }
 }
 
@@ -162,6 +189,19 @@ data "aws_iam_policy_document" "logging" {
     effect    = "Allow"
     actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.invocation[0].arn}/*"]
+  }
+
+  # SSE-KMS makes the object write a two-permission operation: s3:PutObject is
+  # not enough without the data key.
+  dynamic "statement" {
+    for_each = local.kms_count > 0 ? [1] : []
+
+    content {
+      sid       = "UseLogEncryptionKey"
+      effect    = "Allow"
+      actions   = ["kms:GenerateDataKey", "kms:Encrypt", "kms:DescribeKey"]
+      resources = [aws_kms_key.logs[0].arn]
+    }
   }
 }
 
@@ -279,14 +319,70 @@ data "aws_iam_policy_document" "invoke" {
     sid    = "InvokeFoundationModel"
     effect = "Allow"
 
-    actions = [
-      "bedrock:InvokeModel",
-      "bedrock:InvokeModelWithResponseStream",
-      "bedrock:Converse",
-      "bedrock:ConverseStream",
-    ]
+    actions = local.invoke_actions
 
     resources = ["arn:aws:bedrock:${local.region}::foundation-model/${var.model_id}"]
+
+    # Data residency. Pins the call to an approved region regardless of what
+    # the SDK is configured with. aws:RequestedRegion is a global condition
+    # key, so the same clause works for any AWS service.
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = local.allowed_regions
+    }
+
+    # Forces every invoke to carry a guardrail. The key is only present on the
+    # request when the caller passes guardrailConfig, and StringEquals against
+    # an absent key evaluates false — so an unguarded call fails to match this
+    # Allow and falls through to an implicit deny. That is the enforcement.
+    dynamic "condition" {
+      for_each = local.require_guardrail ? [1] : []
+
+      content {
+        test     = "StringEquals"
+        variable = "bedrock:GuardrailIdentifier"
+        values   = [local.guardrail_condition_value]
+      }
+    }
+
+    # Confines the call to the private path through the VPC interface endpoint.
+    dynamic "condition" {
+      for_each = local.require_vpce ? [1] : []
+
+      content {
+        test     = "StringEquals"
+        variable = "aws:SourceVpce"
+        values   = [aws_vpc_endpoint.bedrock_runtime[0].id]
+      }
+    }
+  }
+
+  # Cross-region inference profiles are the quiet way to break data residency:
+  # they transparently route inference to other regions for capacity. The Allow
+  # above does not cover them, but not for the reason most people assume —
+  # an inference profile is a *different resource type* with a different ARN
+  # shape, carrying an account ID where a foundation model has none:
+  #
+  #   arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0
+  #   arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-lite-v1:0
+  #
+  # So a carefully model-scoped Allow simply fails to match, and a caller who
+  # switches to a "us." profile gets denied by omission. This explicit Deny
+  # makes the intent legible rather than accidental, and survives someone later
+  # widening the Allow to a wildcard resource.
+  dynamic "statement" {
+    for_each = var.deny_cross_region_inference ? [1] : []
+
+    content {
+      sid     = "DenyCrossRegionInferenceProfiles"
+      effect  = "Deny"
+      actions = local.invoke_actions
+      resources = [
+        "arn:aws:bedrock:*:*:inference-profile/*",
+        "arn:aws:bedrock:*:*:application-inference-profile/*",
+      ]
+    }
   }
 
   dynamic "statement" {
@@ -309,7 +405,7 @@ data "aws_iam_policy_document" "invoke" {
 }
 
 resource "aws_iam_policy" "invoke" {
-  name        = "${local.name}-invoke"
+  name        = "${local.name}-invoke${var.policy_name_suffix}"
   description = "Least-privilege Bedrock invoke access for ${var.model_id}"
   policy      = data.aws_iam_policy_document.invoke.json
 

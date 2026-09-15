@@ -33,6 +33,31 @@ output "invoke_policy_arn" {
   value       = aws_iam_policy.invoke.arn
 }
 
+output "invoke_policy_json" {
+  description = "Rendered invoke policy, including the region and guardrail conditions"
+  value       = data.aws_iam_policy_document.invoke.json
+}
+
+output "allowed_regions" {
+  description = "Regions the invoke policy permits, via aws:RequestedRegion"
+  value       = local.allowed_regions
+}
+
+output "log_encryption_key_arn" {
+  description = "Customer-managed key encrypting the invocation logs"
+  value       = try(aws_kms_key.logs[0].arn, null)
+}
+
+output "vpc_endpoint_id" {
+  description = "Interface endpoint for bedrock-runtime, used by the aws:SourceVpce condition"
+  value       = try(aws_vpc_endpoint.bedrock_runtime[0].id, null)
+}
+
+output "vpc_endpoint_dns" {
+  description = "Private DNS names the endpoint answers on"
+  value       = try(aws_vpc_endpoint.bedrock_runtime[0].dns_entry[*].dns_name, null)
+}
+
 output "app_env" {
   description = "Copy-paste environment for bedrock/app/invoke.py"
   value = join(" ", compact([

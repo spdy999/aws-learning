@@ -27,7 +27,42 @@ with `AccessDeniedException`.
 | IAM role `<project>-invocation-logging` | Role Bedrock assumes to deliver those logs |
 | `aws_bedrock_model_invocation_logging_configuration` | Turns logging on |
 | Guardrail + published version | Content filters, one denied topic, PII masking |
-| IAM policy `<project>-invoke` | `InvokeModel` / `Converse` scoped to one model ARN |
+| IAM policy `<project>-invoke` | `InvokeModel` / `Converse` scoped to one model ARN, region-pinned, guardrail-required |
+| KMS CMK + alias | Encrypts the invocation logs, rotation on |
+| VPC + interface endpoint (optional) | Private path to `bedrock-runtime` over PrivateLink |
+
+### The three conditions on the invoke policy
+
+```json
+"Condition": { "StringEquals": {
+  "aws:RequestedRegion": "eu-central-1",
+  "bedrock:GuardrailIdentifier": "arn:aws:bedrock:...:guardrail/abc123:1"
+}}
+```
+
+- **`aws:RequestedRegion`** — the data-residency control. The credential cannot
+  call Bedrock outside `allowed_regions` no matter how the SDK is configured.
+- **`bedrock:GuardrailIdentifier`** — forces every call to carry the guardrail.
+  The key is only present when the caller passes `guardrailConfig`, and
+  `StringEquals` against an absent key is false, so an unguarded call fails to
+  match the Allow and hits the implicit deny. The value ends in `:<version>`,
+  pinning callers to the published version so Draft edits cannot reach them.
+- **`aws:SourceVpce`** — optional, ties the credential to the interface
+  endpoint, so a leaked key is useless from the open internet.
+
+Plus an explicit `Deny` on inference profile ARNs. Cross-region inference
+profiles route to other regions for capacity and silently break residency. Note
+the ARN shapes differ — a profile carries an account ID, a foundation model does
+not:
+
+```
+arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0
+arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-lite-v1:0
+```
+
+So a model-scoped Allow never matches a profile call in the first place. The
+explicit Deny makes that intentional rather than accidental, and it survives
+someone later widening the Allow to a wildcard.
 
 The logging configuration is a **singleton per account per region**. If the
 playground account already has one, `terraform apply` overwrites it and
@@ -154,6 +189,13 @@ aws s3 ls "s3://$BUCKET/invocations/" --recursive
 | `enable_guardrail` | `true` | Disable if the playground denies `bedrock:CreateGuardrail` |
 | `attach_invoke_policy_to_caller` | `false` | Attach the invoke policy to the calling IAM user. Blocked by SCP on KodeKloud |
 | `log_retention_days` | `7` | CloudWatch retention |
+| `allowed_regions` | `[]` | `aws:RequestedRegion` allow-list. Empty means pin to `aws_region` |
+| `require_guardrail_on_invoke` | `true` | Add the `bedrock:GuardrailIdentifier` condition |
+| `deny_cross_region_inference` | `true` | Explicit Deny on inference profile ARNs |
+| `enable_customer_managed_key` | `true` | CMK for the logs instead of an AWS-managed key. ~USD 1/month |
+| `enable_vpc_endpoint` | `false` | VPC + PrivateLink endpoint for `bedrock-runtime`. ~USD 7/month per AZ |
+| `require_vpc_endpoint_on_invoke` | `false` | Add the `aws:SourceVpce` condition. Needs the endpoint |
+| `policy_name_suffix` | `""` | Workaround for IAM being create-only on KodeKloud, see below |
 
 Model ids worth trying, in rough cost order:
 `amazon.nova-micro-v1:0`, `amazon.nova-lite-v1:0`,
@@ -190,6 +232,8 @@ Measured against KodeKloud account `639493421714` on the AWS AI playground.
 | `bedrock:InvokeModel` | `AccessDenied` in every region, for every model, and for inference profiles too | None. Use `guardrail.py`, or run against your own account |
 | `iam:AttachUserPolicy` | Explicit deny via org SCP `p-c59a0kba` | `attach_invoke_policy_to_caller = false` |
 | `iam:TagPolicy` | `CreatePolicy` fails when a `tags` block is present | `aws_iam_policy.invoke` carries no tags |
+| `iam:CreatePolicyVersion` | Editing an existing policy fails; `apply` cannot update it | Bump `policy_name_suffix` to create a new policy |
+| `iam:DeletePolicy` | `-replace` cannot destroy it either, so IAM is effectively create-only | `terraform state rm aws_iam_policy.invoke`, then bump the suffix |
 | `iam:ListAttachedUserPolicies` | SCP deny — cannot audit your own grants | None |
 
 The invoke denial is `no identity-based policy allows the bedrock:InvokeModel
